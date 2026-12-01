@@ -1333,6 +1333,177 @@ namespace platf::virtual_tablet {
         }
       }
     }
+
+    // ---------------------------------------------------------------- recovery after a driver crash
+    //
+    // When the tablet driver's program dies, the one that comes back may no longer see the tablet
+    // (Wacom Center: "Connect a device"): the pen was dead until someone restarted the Wacom
+    // service or the PC. While a stream wants the tablet, a watch every 2 s:
+    // - the driver's program was replaced (it crashed and came back): the tablet is unplugged and
+    //   plugged in again, so the new one finds it as at the start;
+    // - the Wacom driver's program has been gone for 20 s although its service runs: the service
+    //   is restarted (what one did by hand), then the above;
+    // - the tablet's own connection is gone for 30 s: it is plugged in again.
+    // Meanwhile pen input goes through Windows Ink (see ready()).
+
+    std::atomic<int> g_watch_generation {0};
+
+    /// The tablet driver's programs (Wacom's, or Huion's for the Huion model), sorted
+    std::vector<DWORD> driver_pids(bool huion) {
+      std::vector<DWORD> pids;
+      HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+      if (snapshot == INVALID_HANDLE_VALUE) {
+        return pids;
+      }
+      PROCESSENTRY32W entry {};
+      entry.dwSize = sizeof(entry);
+      for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+        bool match = huion ? (_wcsicmp(entry.szExeFile, L"HuionTabletCore.exe") == 0 || _wcsicmp(entry.szExeFile, L"TabletDriverCore.exe") == 0) :
+                             _wcsicmp(entry.szExeFile, L"Wacom_Tablet.exe") == 0;
+        if (match) {
+          pids.push_back(entry.th32ProcessID);
+        }
+      }
+      CloseHandle(snapshot);
+      std::sort(pids.begin(), pids.end());
+      return pids;
+    }
+
+    /// Stop and start the Wacom service (we run as SYSTEM); true when it runs again
+    bool restart_wacom_service() {
+      bool ok = false;
+      if (SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)) {
+        for (const wchar_t *name : {L"WTabletServicePro", L"WTabletServiceCon"}) {
+          SC_HANDLE service = OpenServiceW(scm, name, SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS);
+          if (!service) {
+            continue;
+          }
+          SERVICE_STATUS status {};
+          ControlService(service, SERVICE_CONTROL_STOP, &status);
+          for (int i = 0; i < 60 && QueryServiceStatus(service, &status) && status.dwCurrentState != SERVICE_STOPPED; i++) {
+            std::this_thread::sleep_for(250ms);
+          }
+          ok = StartServiceW(service, 0, nullptr) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING;
+          CloseServiceHandle(service);
+          break;
+        }
+        CloseServiceHandle(scm);
+      }
+      return ok;
+    }
+
+    /// Unplug the tablet and plug it in again (Windows and the driver see it arrive anew)
+    void replug(const char *why) {
+      BOOST_LOG(warning) << "Virtual tablet: "sv << why << ": unplugging it and plugging it in again"sv;
+      {
+        std::lock_guard lg(g_plug_mutex);
+        std::string out;
+        DWORD code = 0;
+        if (run_usbip(L"port", out, code)) {
+          int port = our_usbip_port(out);
+          if (port >= 0) {
+            out.clear();
+            run_usbip(L"detach -p " + std::to_wstring(port), out, code);
+          }
+        }
+      }
+      std::this_thread::sleep_for(2s);
+      apply_plugged();
+    }
+
+    void watch_driver(int generation) {
+      using clock = std::chrono::steady_clock;
+      const clock::time_point never {};
+      std::vector<DWORD> known;  // the driver's programs while the tablet was plugged in
+      bool known_valid = false;
+      std::vector<DWORD> restarted;  // the ones that replaced them, settling
+      clock::time_point restarted_since = never, missing_since = never, detached_since = never;
+      clock::time_point service_restarted = never, last_attach = never;
+
+      while (!g_stopping && g_watch_generation == generation) {
+        std::this_thread::sleep_for(2s);
+        if (g_stopping || g_watch_generation != generation) {
+          break;
+        }
+        auto now = clock::now();
+        if (!g_want_plugged || !available()) {  // (no driver or usbip-win2: Windows Ink anyway)
+          known_valid = false;
+          restarted.clear();
+          restarted_since = missing_since = detached_since = never;
+          continue;
+        }
+
+        bool attached, huion;
+        {
+          std::lock_guard lg(g_mutex);
+          attached = g_session && g_session->alive;
+          huion = g_huion;
+        }
+
+        // The tablet's connection is gone although a stream wants it (a stream's start takes up
+        // to 25 s: the screens settle first)
+        if (!attached) {
+          known_valid = false;
+          if (detached_since == never) {
+            detached_since = now;
+          } else if (now - detached_since > 30s && (last_attach == never || now - last_attach > 60s)) {
+            last_attach = now;
+            detached_since = never;
+            BOOST_LOG(warning) << "Virtual tablet: not plugged in although a stream wants it: plugging it in again"sv;
+            apply_plugged();
+          }
+          continue;
+        }
+        detached_since = never;
+
+        auto pids = driver_pids(huion);
+        if (!known_valid) {
+          known = pids;
+          known_valid = true;
+          restarted.clear();
+          restarted_since = missing_since = never;
+          continue;
+        }
+        bool lost = std::any_of(known.begin(), known.end(), [&](DWORD pid) {
+          return !std::binary_search(pids.begin(), pids.end(), pid);
+        });
+        if (!lost) {
+          known = pids;  // only new ones (another user's session): nothing died
+          missing_since = never;
+          continue;
+        }
+
+        if (pids.empty()) {
+          restarted.clear();
+          restarted_since = never;
+          if (missing_since == never) {
+            missing_since = now;
+            BOOST_LOG(warning) << "Virtual tablet: the tablet driver's program ended"sv;
+          } else if (!huion && now - missing_since > 20s && (service_restarted == never || now - service_restarted > 5min)) {
+            service_restarted = now;
+            bool ok = restart_wacom_service();
+            BOOST_LOG(warning) << "Virtual tablet: the Wacom driver's program has been gone for 20 s; "sv
+                               << (ok ? "restarted the Wacom service"sv : "couldn't restart the Wacom service"sv);
+          }
+          continue;
+        }
+        missing_since = never;
+
+        // Came back: once it has had a few seconds to start, the tablet arrives anew for it
+        if (pids != restarted) {
+          restarted = pids;
+          restarted_since = now;
+          continue;
+        }
+        if (now - restarted_since < 5s) {
+          continue;
+        }
+        replug("the tablet driver's program restarted");
+        known_valid = false;
+        restarted.clear();
+        restarted_since = never;
+      }
+    }
   }  // namespace
 
   /**
@@ -1524,6 +1695,9 @@ namespace platf::virtual_tablet {
         }
       }
     });
+    // Back after a tablet driver crash (see watch_driver())
+    std::thread(watch_driver, ++g_watch_generation).detach();
+
     // Unplugged until a stream starts (also removes one left plugged in by a previous run:
     // usbip-win2 reconnects that one by itself a few seconds after we start, so look again)
     g_want_plugged = false;
@@ -1543,6 +1717,7 @@ namespace platf::virtual_tablet {
       return;
     }
     g_stopping = true;
+    g_watch_generation++;  // the driver watch ends
     if (g_listen != INVALID_SOCKET) {
       ::closesocket(g_listen);
       g_listen = INVALID_SOCKET;

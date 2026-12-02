@@ -1105,6 +1105,23 @@ namespace platf {
     }
   }
 
+  /**
+   * @brief Whether Windows is showing Winlogon's secure desktop (the sign-in, lock and UAC screens).
+   */
+  static bool input_desktop_is_secure() {
+    HDESK desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!desk) {
+      // Only the secure desktop refuses a look (and never to SYSTEM): count it as that
+      return true;
+    }
+    wchar_t name[64] {};
+    DWORD needed = 0;
+    const bool secure = GetUserObjectInformationW(desk, UOI_NAME, name, sizeof(name), &needed) &&
+                        lstrcmpiW(name, L"Winlogon") == 0;
+    CloseDesktop(desk);
+    return secure;
+  }
+
   void streaming_will_start() {
     static std::once_flag load_wlanapi_once_flag;
     std::call_once(load_wlanapi_once_flag, []() {
@@ -1191,8 +1208,13 @@ namespace platf {
       }
     }
 
-    // If there is no mouse connected, enable Mouse Keys to force the cursor to appear
-    if (!GetSystemMetrics(SM_MOUSEPRESENT)) {
+    // If there is no mouse connected, enable Mouse Keys to force the cursor to appear. Not on the
+    // sign-in, lock or UAC screen: on a PC without monitors, turning Mouse Keys on there took the
+    // stream's virtual display down a fraction of a second later, every time (its driver stopped
+    // with Code 43), while the same stream after signing in was fine.
+    if (!GetSystemMetrics(SM_MOUSEPRESENT) && input_desktop_is_secure()) {
+      BOOST_LOG(info) << "No mouse, but the sign-in or lock screen is showing: Mouse Keys stay off (the pointer may only appear once the virtual tablet is plugged in, or after signing in)"sv;
+    } else if (!GetSystemMetrics(SM_MOUSEPRESENT)) {
       BOOST_LOG(info) << "A mouse was not detected. Sunshine will enable Mouse Keys while streaming to force the mouse cursor to appear.";
 
       // Get the current state of Mouse Keys so we can restore it when streaming is over
